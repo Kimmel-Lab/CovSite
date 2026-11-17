@@ -4,10 +4,12 @@ Cov_Screen.py — evaluate a saved LGBMRanker pkl on training + labels CSVs.
 Uses the same (Name × Warhead) query groups, warhead matching, and metrics as
 Training_Cov_Screen.py, but skips training and only runs inference + reporting.
 
-Hit counting is one row per label (Name + Residue + ResNum + Chain). By default
-a label is a hit if ANY training-matched warhead succeeds. With --perfect-match,
+Hit counting is one row per ligand base Name + Residue + ResNum + Chain.
+CovSite Names that differ only by warhead suffix (e.g. ...-Aldehyde vs
+...-Carbamate_amide_like) are collapsed to the same base Name. By default a
+label is a hit if ANY training-matched warhead succeeds. With --perfect-match,
 labels that list multiple Frankenstein warheads require EVERY training-matched
-warhead query group to hit.
+warhead query group to hit. There is at most one hit counted per base Name × site.
 
 Usage:
     python Cov_Screen.py \\
@@ -69,12 +71,15 @@ from Training_Cov_Screen import (
     _matching_training_warheads,
     _normalize_resnum,
     evaluate_predictions,
+    ligand_base_name,
     load_and_merge,
+    parse_frankenstein_warheads,
     summarize_eval_metrics,
     summarize_screen_metrics,
     analyze_residue_composition,
     print_residue_composition,
     export_shap_csvs,
+    unmatched_warhead_label_record,
 )
 
 
@@ -85,6 +90,83 @@ def make_label_key(name, residue, resnum, chain) -> tuple[str, str, str, str]:
         _normalize_resnum(resnum),
         str(chain).strip().upper(),
     )
+
+
+SMILES_COL = "electrophile_smiles"
+
+
+def build_name_smiles_map(df: pd.DataFrame) -> dict[str, str]:
+    """
+    Map ligand base Name (upper) -> input electrophile SMILES.
+
+    CovSite Names sanitize the SMILES (brackets, bonds and stereo all collapse
+    to '_'), so reports carry the original string alongside the Name.
+    """
+    name_col = "_base_name" if "_base_name" in df.columns else "_name_upper"
+    if SMILES_COL not in df.columns or name_col not in df.columns:
+        return {}
+
+    out: dict[str, str] = {}
+    for name, smiles in zip(df[name_col], df[SMILES_COL]):
+        key = str(name).strip().upper()
+        if not key or key in out or pd.isna(smiles):
+            continue
+        text = str(smiles).strip()
+        if text:
+            out[key] = text
+    return out
+
+
+def load_labels_smiles_map(labels_csv: str | None) -> dict[str, str]:
+    """
+    Fallback Name -> SMILES map from the labels CSV.
+
+    Candidate CSVs written before electrophile_smiles was carried through do
+    not have the column, but the labels CSV always does.
+    """
+    if not labels_csv:
+        return {}
+    try:
+        labels = pd.read_csv(labels_csv, sep=",", engine="c", low_memory=False)
+    except (OSError, ValueError, pd.errors.ParserError):
+        return {}
+    if "Name" not in labels.columns or SMILES_COL not in labels.columns:
+        return {}
+
+    out: dict[str, str] = {}
+    for name, smiles in zip(labels["Name"], labels[SMILES_COL]):
+        key = ligand_base_name(name).upper()
+        if not key or key in out or pd.isna(smiles):
+            continue
+        text = str(smiles).strip()
+        if text:
+            out[key] = text
+    return out
+
+
+def attach_electrophile_smiles(
+    frame: pd.DataFrame,
+    name_smiles: dict[str, str],
+    name_col: str = "Name",
+) -> pd.DataFrame:
+    """Insert electrophile_smiles immediately after the ligand name column."""
+    if frame.empty or not name_smiles or name_col not in frame.columns:
+        return frame
+    if SMILES_COL in frame.columns:
+        return frame
+
+    def lookup(value) -> str:
+        # Names may still carry the CovSite warhead suffix (score-only mode).
+        key = str(value).strip().upper()
+        if key in name_smiles:
+            return name_smiles[key]
+        return name_smiles.get(ligand_base_name(value).upper(), "")
+
+    out = frame.copy()
+    out.insert(
+        out.columns.get_loc(name_col) + 1, SMILES_COL, out[name_col].map(lookup)
+    )
+    return out
 
 
 def vs_site_column(residue: str, resnum, chain: str) -> str:
@@ -151,12 +233,12 @@ def filter_vs_site_eval(
 
 
 def build_name_warhead_counts(labels_csv: str) -> dict[str, int]:
-    """Frankenstein warhead count per ligand Name (for perfect-match in VS)."""
+    """Frankenstein warhead count per ligand base Name (for perfect-match in VS)."""
     labels = pd.read_csv(labels_csv, sep=",", engine="c", low_memory=False)
-    counts: dict[str, int] = {}
+    warhead_sets: dict[str, set[str]] = {}
 
     for _, row in labels.iterrows():
-        name = str(row["Name"]).strip().upper()
+        name = ligand_base_name(row["Name"]).strip().upper()
         frank = row.get("Frankenstein_Warhead", row.get("Warhead", ""))
         if pd.isna(frank) or not str(frank).strip():
             wh_set = (
@@ -164,13 +246,13 @@ def build_name_warhead_counts(labels_csv: str) -> dict[str, int]:
                 if pd.notna(row.get("Warhead")) else set()
             )
             wh_set.discard("")
-            n = len(wh_set) if wh_set else 1
         else:
-            n = len([w for w in str(frank).split(",") if w.strip()])
-            n = max(n, 1)
-        counts[name] = max(counts.get(name, 0), n)
+            wh_set = parse_frankenstein_warheads(frank)
+        if not wh_set:
+            wh_set = set()
+        warhead_sets.setdefault(name, set()).update(wh_set)
 
-    return counts
+    return {name: max(len(whs), 1) for name, whs in warhead_sets.items()}
 
 
 def _format_site_label(residue, resnum, chain) -> str:
@@ -207,11 +289,12 @@ def _check_warhead_coverage(
 
 def load_merged_for_vs(training_csv: str, labels_csv: str) -> pd.DataFrame:
     """
-    Load all training candidates for ligand Names in labels.
+    Load all training candidates for ligand base Names in labels.
 
     Labels supply Name + warhead matching only. Residue/ResNum/Chain in the labels
-    CSV are ignored. Every screened residue in each matched (Name × Warhead) group
-    is retained.
+    CSV are ignored. Names that differ only by CovSite warhead suffix are
+    collapsed to one ligand base name. Every screened residue in each matched
+    (base Name × Warhead) group is retained.
     """
     print("\n[INFO] VS load: all training candidates per ligand query group...")
     train_df = pd.read_csv(training_csv, sep=",", engine="c", low_memory=False)
@@ -219,59 +302,93 @@ def load_merged_for_vs(training_csv: str, labels_csv: str) -> pd.DataFrame:
 
     train_df["_name_upper"] = train_df["Name"].str.strip().str.upper()
     train_df["_warhead_lower"] = train_df["Warhead"].str.strip().str.lower()
+    train_df["_base_name"] = [
+        ligand_base_name(name, warhead).upper()
+        for name, warhead in zip(train_df["Name"], train_df["Warhead"])
+    ]
     train_df["Residue"] = train_df["Residue"].str.strip().str.upper()
     train_df["_resnum_str"] = train_df["ResNum"].map(_normalize_resnum)
     train_df["_chain_upper"] = train_df["Chain"].astype(str).str.strip().str.upper()
 
     label_df["_name_upper"] = label_df["Name"].str.strip().str.upper()
-
-    train_df = train_df[train_df["Residue"].isin(VALID_RESIDUES)].copy()
-    train_df = train_df.drop_duplicates(
-        subset=["_name_upper", "Residue", "_resnum_str", "_chain_upper", "_warhead_lower"],
-        keep="first",
+    label_df["_base_name"] = label_df["Name"].map(
+        lambda value: ligand_base_name(value).upper()
     )
 
+    train_df = train_df[train_df["Residue"].isin(VALID_RESIDUES)].copy()
+    dedup_subset = [
+        "_base_name", "Residue", "_resnum_str", "_chain_upper", "_warhead_lower",
+    ]
+    if "electrophile_smiles" in train_df.columns:
+        train_df["_elec_smiles_key"] = (
+            train_df["electrophile_smiles"]
+            .map(lambda v: "" if pd.isna(v) else str(v).strip().casefold())
+        )
+        dedup_subset.append("_elec_smiles_key")
+    train_df = train_df.drop_duplicates(subset=dedup_subset, keep="first")
+
     warheads_by_name: dict[str, list[str]] = (
-        train_df.groupby("_name_upper")["Warhead"]
+        train_df.groupby("_base_name")["Warhead"]
         .apply(lambda s: list(s.unique()))
         .to_dict()
     )
 
     name_warheads: dict[str, set[str]] = {}
-    unmatched_names: set[str] = set()
+    unmatched_warhead_labels: list[dict] = []
+    seen_unmatched: set[str] = set()
 
     for _, lrow in label_df.iterrows():
-        name = lrow["_name_upper"]
+        base_name = lrow["_base_name"]
         frank_wh = lrow.get("Frankenstein_Warhead", lrow.get("Warhead", ""))
 
-        matched_whs = _matching_training_warheads(name, frank_wh, warheads_by_name)
+        matched_whs = _matching_training_warheads(
+            base_name, frank_wh, warheads_by_name
+        )
         if not matched_whs:
-            unmatched_names.add(name)
+            # One audit row per base Name (VS ignores site columns).
+            if base_name not in seen_unmatched:
+                seen_unmatched.add(base_name)
+                unmatched_warhead_labels.append(
+                    unmatched_warhead_label_record(
+                        lrow,
+                        base_name,
+                        frank_wh,
+                        warheads_by_name.get(base_name, []),
+                    )
+                )
             continue
 
-        name_warheads.setdefault(name, set()).update(matched_whs)
+        name_warheads.setdefault(base_name, set()).update(matched_whs)
 
     if not name_warheads:
         print("ERROR: No training rows matched any label Name. Check name/warhead formats.")
         sys.exit(1)
 
     pair_rows = [
-        {"_name_upper": name, "_warhead_lower": wh}
+        {"_base_name": name, "_warhead_lower": wh}
         for name, whs in sorted(name_warheads.items())
         for wh in sorted(whs)
     ]
     pairs_df = pd.DataFrame(pair_rows)
 
-    merged = train_df.merge(pairs_df, on=["_name_upper", "_warhead_lower"], how="inner")
-    merged["query_group"] = merged["_name_upper"] + "__" + merged["_warhead_lower"]
+    merged = train_df.merge(pairs_df, on=["_base_name", "_warhead_lower"], how="inner")
+    merged["query_group"] = merged["_base_name"] + "__" + merged["_warhead_lower"]
+    merged["_name_upper"] = merged["_base_name"]
     merged["target_residue_type"] = merged["Residue"]
 
     print(f"  Training rows (VS) : {len(merged):,}")
-    print(f"  Ligand Names       : {merged['_name_upper'].nunique():,}")
+    print(f"  Ligand base Names  : {merged['_base_name'].nunique():,}")
     print(f"  Query groups       : {merged['query_group'].nunique():,}")
-    if unmatched_names:
-        print(f"  Unmatched Names    : {len(unmatched_names):,}")
+    if unmatched_warhead_labels:
+        print(f"  Unmatched Names    : {len(unmatched_warhead_labels):,}")
+        preview = ", ".join(
+            str(rec.get("Name") or rec.get("base_name") or "?")
+            for rec in unmatched_warhead_labels[:5]
+        )
+        suffix = "..." if len(unmatched_warhead_labels) > 5 else ""
+        print(f"    e.g. {preview}{suffix}")
 
+    merged.attrs["unmatched_warhead_labels"] = unmatched_warhead_labels
     return merged
 
 
@@ -770,36 +887,47 @@ def print_vs_pred_score_results(
 
 def build_label_warhead_counts(labels_csv: str) -> dict[tuple[str, str, str, str], int]:
     """
-    Count Frankenstein warheads listed per label (same convention as baby_frank).
+    Count Frankenstein warheads listed per ligand base Name × site.
+
+    Names that differ only by CovSite warhead suffix are collapsed first.
     """
     labels = pd.read_csv(labels_csv, sep=",", engine="c", low_memory=False)
-    counts: dict[tuple[str, str, str, str], int] = {}
+    warhead_sets: dict[tuple[str, str, str, str], set[str]] = {}
 
     for _, row in labels.iterrows():
-        key = make_label_key(row["Name"], row["Residue"], row["ResNum"], row["Chain"])
+        base_name = ligand_base_name(row["Name"])
+        key = make_label_key(base_name, row["Residue"], row["ResNum"], row["Chain"])
         frank = row.get("Frankenstein_Warhead", row.get("Warhead", ""))
         if pd.isna(frank) or not str(frank).strip():
-            wh_set = {str(row.get("Warhead", "")).strip().lower()} if pd.notna(row.get("Warhead")) else set()
+            wh_set = (
+                {str(row.get("Warhead", "")).strip().lower()}
+                if pd.notna(row.get("Warhead"))
+                else set()
+            )
             wh_set.discard("")
-            n = len(wh_set) if wh_set else 1
         else:
-            n = len([w for w in str(frank).split(",") if w.strip()])
-            n = max(n, 1)
-        counts[key] = n
+            wh_set = parse_frankenstein_warheads(frank)
+        warhead_sets.setdefault(key, set()).update(wh_set)
 
-    return counts
+    return {key: max(len(whs), 1) for key, whs in warhead_sets.items()}
 
 
 def enrich_query_group_eval(
     eval_df: pd.DataFrame,
     merged: pd.DataFrame,
+    labels_csv: str | None = None,
 ) -> pd.DataFrame:
-    """Attach label site + warhead metadata to per-query-group metrics."""
+    """Attach label site + warhead metadata to per-query-group metrics.
+
+    labels_csv is an optional fallback source for electrophile_smiles when the
+    candidate CSV predates that column.
+    """
+    name_col = "_base_name" if "_base_name" in merged.columns else "_name_upper"
     if {"tgt_residue", "tgt_resnum", "tgt_chain"}.issubset(merged.columns):
         meta = (
             merged.groupby("query_group")
             .agg(
-                Name=("_name_upper", "first"),
+                Name=(name_col, "first"),
                 Residue=("tgt_residue", "first"),
                 ResNum=("tgt_resnum", "first"),
                 Chain=("tgt_chain", "first"),
@@ -814,7 +942,7 @@ def enrich_query_group_eval(
         meta = (
             targets.groupby("query_group")
             .agg(
-                Name=("_name_upper", "first"),
+                Name=(name_col, "first"),
                 Residue=("Residue", "first"),
                 ResNum=("ResNum", "first"),
                 Chain=("Chain", "first"),
@@ -822,7 +950,10 @@ def enrich_query_group_eval(
             )
             .reset_index()
         )
-    return eval_df.merge(meta, on="query_group", how="left")
+    meta["Name"] = meta["Name"].map(lambda value: ligand_base_name(value).upper())
+    out = eval_df.merge(meta, on="query_group", how="left")
+    name_smiles = build_name_smiles_map(merged) or load_labels_smiles_map(labels_csv)
+    return attach_electrophile_smiles(out, name_smiles)
 
 
 def aggregate_label_eval_rows(
@@ -832,20 +963,24 @@ def aggregate_label_eval_rows(
     strict_warhead_coverage: bool = False,
 ) -> pd.DataFrame:
     """
-    Collapse warhead-level (query-group) rows to one row per label site.
+    Collapse warhead-level (query-group) rows to one row per ligand base site.
 
-    Default: label hits if any matched warhead query group hits.
-    perfect_match + label lists multiple Frankenstein warheads: all matched
-    warhead query groups must hit (same as baby_frank).
+    Names are warhead-suffix-stripped first, so ...-Aldehyde and
+    ...-Carbamate_amide_like contribute to the same label. Default: label hits
+    if any matched warhead query group hits. perfect_match + label lists
+    multiple Frankenstein warheads: all matched warhead query groups must hit.
     """
     if eval_df.empty:
         return eval_df.copy()
+
+    work = eval_df.copy()
+    work["Name"] = work["Name"].map(lambda value: ligand_base_name(value).upper())
 
     rows_out: list[dict] = []
     incomplete_labels = 0
 
     group_cols = ["Name", "Residue", "ResNum", "Chain"]
-    for key, grp in eval_df.groupby(group_cols, sort=True):
+    for key, grp in work.groupby(group_cols, sort=True):
         label_key = make_label_key(key[0], key[1], key[2], key[3])
         label_wh_count = label_wh_counts.get(label_key, 1)
         n_matched = len(grp)
@@ -881,6 +1016,11 @@ def aggregate_label_eval_rows(
 
         rows_out.append({
             "Name":                   key[0],
+            SMILES_COL:               (
+                str(grp[SMILES_COL].iloc[0])
+                if SMILES_COL in grp.columns and pd.notna(grp[SMILES_COL].iloc[0])
+                else ""
+            ),
             "Residue":                key[1],
             "ResNum":                 key[2],
             "Chain":                  key[3],
@@ -910,7 +1050,10 @@ def aggregate_label_eval_rows(
             f"--perfect-match was enabled."
         )
 
-    return pd.DataFrame(rows_out)
+    out = pd.DataFrame(rows_out)
+    if SMILES_COL in out.columns and not out[SMILES_COL].astype(bool).any():
+        out = out.drop(columns=[SMILES_COL])
+    return out
 
 
 def per_residue_screen_breakdown(
@@ -1237,19 +1380,29 @@ def load_unlabeled_candidates(training_csv: str) -> pd.DataFrame:
     df = df.copy()
     df["_name_upper"] = df["Name"].astype(str).str.strip().str.upper()
     df["_warhead_lower"] = df["Warhead"].astype(str).str.strip().str.lower()
+    df["_base_name"] = [
+        ligand_base_name(name, warhead).upper()
+        for name, warhead in zip(df["Name"], df["Warhead"])
+    ]
     df["Residue"] = df["Residue"].astype(str).str.strip().str.upper()
     df["_resnum_str"] = df["ResNum"].map(_normalize_resnum)
     df["_chain_upper"] = df["Chain"].astype(str).str.strip().str.upper()
     df["pdb_id"] = df["_name_upper"].str.split("-").str[0]
     df = df[df["Residue"].isin(VALID_RESIDUES)].copy()
-    df = df.drop_duplicates(
-        subset=[
-            "_name_upper", "Residue", "_resnum_str",
-            "_chain_upper", "_warhead_lower",
-        ],
-        keep="first",
-    )
-    df["query_group"] = df["_name_upper"] + "__" + df["_warhead_lower"]
+    dedup_subset = [
+        "_base_name", "Residue", "_resnum_str",
+        "_chain_upper", "_warhead_lower",
+    ]
+    # Keep stereo / SMILES variants that share a CovSite Name (stereo stripped).
+    if "electrophile_smiles" in df.columns:
+        df["_elec_smiles_key"] = (
+            df["electrophile_smiles"]
+            .map(lambda v: "" if pd.isna(v) else str(v).strip().casefold())
+        )
+        dedup_subset.append("_elec_smiles_key")
+    df = df.drop_duplicates(subset=dedup_subset, keep="first")
+    df["query_group"] = df["_base_name"] + "__" + df["_warhead_lower"]
+    df["_name_upper"] = df["_base_name"]
     if df.empty:
         sys.exit("[ERROR] No supported nucleophile candidate rows were found.")
     return df
@@ -1339,7 +1492,7 @@ def predict_scores(
 def export_scores_csv(df: pd.DataFrame, path: str) -> None:
     cols = [
         c for c in [
-            "Name", "Residue", "ResNum", "Chain", "Warhead",
+            "Name", SMILES_COL, "Residue", "ResNum", "Chain", "Warhead",
             "query_group", "relevance", "pred_score", "candidate_rank",
             "candidate_count", "rank_frac",
         ]
@@ -1525,8 +1678,16 @@ def main() -> None:
         merged = load_unlabeled_candidates(args.training)
     else:
         merged = load_and_merge(args.training, args.labels)
+    unmatched_warhead_labels = list(
+        merged.attrs.get("unmatched_warhead_labels", [])
+    )
     n_groups = merged["query_group"].nunique()
     print(f"\n[INFO] Query groups to score: {n_groups:,}")
+    if unmatched_warhead_labels:
+        print(
+            f"[INFO] Unmatched Frankenstein warhead labels "
+            f"(excluded from hit/miss): {len(unmatched_warhead_labels):,}"
+        )
 
     label_wh_counts = (
         build_label_warhead_counts(args.labels)
@@ -1632,6 +1793,9 @@ def main() -> None:
                 chain=args.chain,
                 resnum=args.resnum,
             )
+        name_smiles = build_name_smiles_map(merged) or load_labels_smiles_map(args.labels)
+        vs_wide_df = attach_electrophile_smiles(vs_wide_df, name_smiles)
+        vs_long_df = attach_electrophile_smiles(vs_long_df, name_smiles)
         if vs_wide_df.empty:
             print("[WARN] VS ranking produced no rows — check --residue/--chain/--resnum.")
     elif score_only_mode:
@@ -1652,7 +1816,7 @@ def main() -> None:
         if eval_qg_df.empty:
             sys.exit("[ERROR] No query groups could be evaluated.")
 
-        eval_qg_df = enrich_query_group_eval(eval_qg_df, merged)
+        eval_qg_df = enrich_query_group_eval(eval_qg_df, merged, args.labels)
         eval_label_df = aggregate_label_eval_rows(
             eval_qg_df,
             args.perfect_match,
@@ -1736,6 +1900,8 @@ def main() -> None:
             n_groups if (vs_mode or score_only_mode) else len(eval_qg_df)
         ),
         "n_labels": int(len(eval_label_df)),
+        "n_unmatched_warhead_labels": len(unmatched_warhead_labels),
+        "unmatched_warhead_labels": unmatched_warhead_labels,
         "overall": overall,
         "per_residue": per_res,
         "per_residue_accuracy": per_residue_accuracy_df.to_dict(orient="records"),
@@ -1819,6 +1985,9 @@ def main() -> None:
                     top_pred_score=("pred_score", "max"),
                 )
             )
+            group_summary = attach_electrophile_smiles(
+                group_summary, build_name_smiles_map(merged)
+            )
             group_summary.to_csv(args.export_query_groups, index=False)
             print(f"[INFO] Per-query-group rankings exported → {args.export_query_groups}")
         else:
@@ -1835,10 +2004,19 @@ def main() -> None:
     if args.export_scores:
         if vs_mode:
             print("[INFO] Exporting scores (--export-scores) in --VS mode.")
-        export_scores_csv(merged, args.export_scores)
+        export_scores_csv(
+            attach_electrophile_smiles(merged, load_labels_smiles_map(args.labels)),
+            args.export_scores,
+        )
 
     if args.export_summary:
         export_results_json(summary, args.export_summary)
+        if unmatched_warhead_labels:
+            unmatched_path = Path(args.export_summary).with_name(
+                Path(args.export_summary).stem + "_unmatched_warheads.csv"
+            )
+            pd.DataFrame(unmatched_warhead_labels).to_csv(unmatched_path, index=False)
+            print(f"[INFO] Unmatched warhead labels exported → {unmatched_path}")
 
     print("Done.")
 
