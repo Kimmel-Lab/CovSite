@@ -1,0 +1,4 @@
+Name,Residue,ResNum,Chain,target_residue_type,matched_warheads
+2Q2T-NC1NCNC2N_CNC12_C_H_1O_C_H_COP_O_O_O_C_H_O_C_H_1O-PHOSPHONATE_GENERAL_ATOM_15_INSTANCE_1,LYS,27,A,LYS,Phosphonate (general) [atom 15; instance 1]
+2Q2T-NC1NCNC2N_CNC12_C_H_1O_C_H_COP_O_O_O_C_H_O_C_H_1O-PHOSPHONATE_GENERAL_ATOM_15_INSTANCE_2,LYS,27,A,LYS,Phosphonate (general) [atom 15; instance 2]
+2Q2T-NC1NCNC2N_CNC12_C_H_1O_C_H_COP_O_O_O_C_H_O_C_H_1O-PHOSPHONATE_GENERAL_ATOM_15_INSTANCE_3,LYS,27,A,LYS,Phosphonate (general) [atom 15; instance 3]

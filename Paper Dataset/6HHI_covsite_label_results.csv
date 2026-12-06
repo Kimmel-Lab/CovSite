@@ -1,0 +1,2 @@
+Name,electrophile_smiles,Residue,ResNum,Chain,target_residue_type,label_warhead_count,n_matched_warheads,matched_warheads,hitting_warheads,hit_at_k,hit_at_top_pct,target_rank,mean_target_rank,ndcg_at_k,n_residues,rank_frac,top_pct,search_space_reduction,rank_bonus,objective,miss_reason
+6HHI-C_CC_O_NC1CCCC_C_O_NC2CCN_CC3CCC_C4NC5CC_NH_C_O_C5CC4_C4CCCCC4_CC3_CC2_C,C=CC(=O)Nc1cccc(C(=O)NC2CCN(Cc3ccc(-c4nc5cc[nH]c(=O)c5cc4-c4ccccc4)cc3)CC2)c1,CYS,296,A,CYS,1,1,Acrylamide warhead,Acrylamide warhead,1,1,1,1,1,103,0,100,0.9902912621359223,1,1.05,
