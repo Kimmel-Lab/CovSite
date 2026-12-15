@@ -1,3 +1,15 @@
+
+## Usage and Licensing
+
+CovSite is available for use without a license for **academic and non-commercial research purposes**.
+
+**Commercial and other non-academic use requires a separate license or contractual agreement.** Organizations interested in using CovSite for commercial purposes must contact Dr. Blaise Kimmel (kimmel.85@osu.edu) to establish a licensing or contractual agreement prior to use.
+
+For licensing inquiries, research collaborations, or commercial partnerships, please contact:
+
+**Dr. Blaise Kimmel**  
+Email: kimmel.85@osu.edu
+
 # CovSite
 
 `CovSite.py` ranks nucleophilic covalent-binding sites for protein–ligand pairs
